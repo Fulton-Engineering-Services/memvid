@@ -3115,6 +3115,47 @@ impl Memvid {
 
         self.data_end = cursor;
 
+        // Vacuum is the one caller allowed to LOWER these two cached high-water
+        // marks, and it must: every live payload was just relocated contiguously
+        // below `cursor` and every segment catalog was cleared above, so nothing
+        // vacuum itself still reads lives above that point. `rebuild_indexes`
+        // clamps `data_end` to `payload_region_end()` (i.e. `cached_payload_end`)
+        // and `header.footer_offset` with `max()`, so leaving either value at its
+        // pre-vacuum height re-pins the file at its pre-vacuum length forever:
+        // the indexes and the fresh TOC get written at the old, far-higher
+        // offsets, and none of the reclaimed gap is released.
+        // Derive the compacted end from live state rather than assuming `cursor`
+        // is the whole story. `rebuild_indexes` re-persists the time/lex/vec/
+        // CLIP/memories/logic-mesh tracks at the new footer, so those manifests
+        // re-pin themselves. The one region it does not re-derive is the replay
+        // segment, whose bytes live above the footer and are only written by the
+        // replay path; cutting them would destroy the only copy. Floor the
+        // truncation point above whatever is still registered there.
+        let mut compacted_end = cursor;
+        // The manifest type exists regardless of the feature (serde
+        // compatibility), and its bytes are the only copy when a replay-enabled
+        // build wrote them, so the floor is applied unconditionally.
+        if let Some(manifest) = self.toc.replay_manifest.as_ref()
+            && let Some(end) = manifest.segment_offset.checked_add(manifest.segment_size)
+        {
+            compacted_end = compacted_end.max(end);
+        }
+        self.cached_payload_end = compacted_end;
+        self.header.footer_offset = compacted_end;
+
+        // `rebuild_indexes` re-persists the time/lex/vec/CLIP/memories/logic-mesh
+        // tracks but not the sketch track, whose bytes live above the footer and
+        // are only written by `persist_sketch_track`. Two things follow. First,
+        // the registered manifest MUST be dropped before the rebuild: leaving it
+        // pointing at the old, now-truncated offsets makes `open()` fail in
+        // `load_sketch_track` with `UnexpectedEof` on the very store vacuum just
+        // repaired. Second, the track is RELOCATED, not discarded: the in-memory
+        // entries are the source of truth and are re-persisted at the new footer
+        // below (same contract as the memories/logic-mesh tracks), so no
+        // candidate-generation state is lost and no rebuild of sketches is
+        // required afterwards.
+        self.toc.sketch_track = None;
+
         self.toc.segments.clear();
         self.toc.indexes.lex_segments.clear();
         self.toc.segment_catalog.lex_segments.clear();
@@ -3142,6 +3183,46 @@ impl Memvid {
         }
 
         self.rebuild_indexes(&[], &[])?;
+        // Relocate the sketch track below the new compaction point: it is the one
+        // registered region `rebuild_indexes` does not re-persist. `persist_sketch_track`
+        // writes at the post-rebuild footer and re-registers its manifest, so the
+        // track survives at an offset the truncated file still contains.
+        if !self.sketch_track.is_empty() {
+            self.persist_sketch_track()?;
+            // `persist_sketch_track` only writes the bytes and advances
+            // `header.footer_offset`; it deliberately leaves the TOC rewrite to
+            // its commit-path callers (mutation.rs:1028). Vacuum is not on that
+            // path, so it must finish the relocation itself: without this the
+            // on-disk TOC still advertises `sketch_track = None` while the bytes
+            // sit above the TOC, i.e. the track would be invisible and the
+            // manifest/data split would be repairable only by re-running
+            // `sketch build`.
+            self.rewrite_toc_footer()?;
+            self.header.toc_checksum = self.toc.toc_checksum;
+            crate::persist_header(&mut self.file, &self.header)?;
+        }
+        // Warranty on the derived point: never leave the file shorter than the
+        // extent the post-vacuum TOC actually addresses. With every re-derived
+        // manifest moved and the replay floor above, `compute_data_end` can only
+        // agree with the rewritten length here; if a future upstream region is
+        // left registered above the footer, this grows the file to it instead of
+        // silently dangling a manifest past EOF.
+        let derived_end = crate::memvid::lifecycle::compute_data_end(&self.toc, &self.header);
+        if self.file.metadata()?.len() < derived_end {
+            self.file.set_len(derived_end)?;
+        }
+
+        // `rebuild_indexes` truncated the file BEFORE the new TOC/footer/header
+        // bytes (and the sketch relocation, when it ran) were durable, and the old
+        // footer at the stale high offset is gone, so a crash in that window would
+        // leave a length below what the on-disk header addresses with nothing for
+        // `find_last_valid_footer` to fall back to. Sync here, after the warranty,
+        // so the contract covers the no-sketch branch and the warranty's own
+        // `set_len` — not just the relocation. This mirrors what
+        // `commit_from_records` does at the end of its persist sequence (:1033),
+        // and precedes the fallible `verify_lex_index_on_commit` below.
+        self.file.sync_all()?;
+
         // Vacuum is the documented recovery from `LexIndexIncomplete`, so it
         // verifies the result instead of merely hoping for it.
         self.verify_lex_index_on_commit()?;
