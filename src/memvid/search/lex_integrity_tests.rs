@@ -288,7 +288,8 @@ fn commit_refuses_a_store_that_cannot_account_for_its_advertised_index() {
     // The defect state: the catalog still advertises its segments, the engine
     // behind them holds nothing, and nothing is pending that would repair it.
     mem.tantivy = Some(TantivyEngine::create().unwrap());
-    mem.tantivy_dirty = false;
+    mem.tantivy_ids_corrupt = false;
+    mem.tantivy_pending = false;
 
     let err = mem
         .commit()

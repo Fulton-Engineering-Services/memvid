@@ -820,7 +820,8 @@ impl Memvid {
     pub(crate) fn init_tantivy(&mut self) -> Result<()> {
         if !self.lex_enabled {
             self.tantivy = None;
-            self.tantivy_dirty = false;
+            self.tantivy_ids_corrupt = false;
+            self.tantivy_pending = false;
             return Ok(());
         }
 
@@ -912,7 +913,12 @@ impl Memvid {
             rebuilt = self.rebuild_tantivy_engine(&mut engine)?;
         }
 
-        self.tantivy_dirty = rebuilt;
+        // A rebuild leaves correct IDs and an unflushed engine. This must never
+        // set `tantivy_ids_corrupt`, which would make the next commit rebuild again
+        // and loop forever.
+        if rebuilt {
+            self.tantivy_pending = true;
+        }
         self.tantivy = Some(engine);
 
         // This handles files created before the segment-based lex_enabled check was added

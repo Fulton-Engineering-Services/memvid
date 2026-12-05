@@ -1535,7 +1535,8 @@ impl DoctorExecutor {
         mem.dirty = false;
         #[cfg(feature = "lex")]
         {
-            mem.tantivy_dirty = false;
+            mem.tantivy_ids_corrupt = false;
+            mem.tantivy_pending = false;
         }
         doctor_log!("doctor: reset_wal - cleared dirty flags");
         Ok(())

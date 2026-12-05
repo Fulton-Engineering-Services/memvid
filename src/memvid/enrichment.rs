@@ -321,7 +321,7 @@ impl Memvid {
         // Soft commit for immediate searchability
         tantivy.soft_commit()?;
 
-        self.tantivy_dirty = true;
+        self.tantivy_pending = true;
         Ok(())
     }
 
