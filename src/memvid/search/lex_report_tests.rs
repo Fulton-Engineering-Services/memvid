@@ -231,26 +231,15 @@ fn lex_engine_report_withholds_the_frame_count_from_a_healthy_store() {
 /// to index must never refuse), and a store that advertises no segments at all.
 #[test]
 fn lex_engine_report_and_the_commit_gate_agree_on_every_state() {
+    crate::run_serial_test(|| {
     let dir = TempDir::new().unwrap();
-
-    // A healthy store the catalog agrees with.
     let mut healthy = text_store(&dir.path().join("agree-healthy.mv2"), &["zephyrolux"]);
     let report = assert_gate_agrees(&mut healthy, "healthy");
     assert_eq!(report.docs, 1);
     assert!(report.indexable_frames.is_none());
-
-    // The defect: the same store, engine emptied under an advertising catalog.
     emptied_engine(&mut healthy);
     let report = assert_gate_agrees(&mut healthy, "advertised-empty-with-indexable");
     assert_eq!(report.indexable_frames, Some(1));
-
-    // An opaque-only store. Measured, and worth pinning: an octet-stream frame that
-    // carries a uri is still indexable today, because the caller's text is stored
-    // *augmented* (`title:`/`uri:` folded in) and any frame with a uri reads as
-    // explicit at the commit and rebuild sites. The residual that would let a frame
-    // carry the caller's own instruction is the `search_text_explicit` follow-up
-    // recorded on `LexFramePlan`; until then "opaque" cannot mean "not indexable"
-    // here, and pretending otherwise would make this test lie about the rule.
     let mut opaque = Memvid::create(dir.path().join("agree-opaque.mv2")).unwrap();
     opaque.enable_lex().unwrap();
     opaque
@@ -267,9 +256,6 @@ fn lex_engine_report_and_the_commit_gate_agree_on_every_state() {
     emptied_engine(&mut opaque);
     let report = assert_gate_agrees(&mut opaque, "opaque-only-emptied");
     assert_eq!(report.indexable_frames, Some(1));
-
-    // A store with nothing to index is healthy, not faulty: the pass runs here,
-    // finds nothing, and both rule sources must abstain.
     let mut empty = Memvid::create(dir.path().join("agree-empty.mv2")).unwrap();
     empty.enable_lex().unwrap();
     empty.commit().unwrap();
@@ -279,9 +265,6 @@ fn lex_engine_report_and_the_commit_gate_agree_on_every_state() {
         Some(0),
         "a real pass ran and found nothing, which is not the same as no pass"
     );
-
-    // A store that advertises no segments claims no index, so it cannot fail to
-    // account for one.
     let mut uncommitted = Memvid::create(dir.path().join("agree-zero-segments.mv2")).unwrap();
     uncommitted.enable_lex().unwrap();
     uncommitted
@@ -296,6 +279,7 @@ fn lex_engine_report_and_the_commit_gate_agree_on_every_state() {
         "nothing advertised: {report:?}"
     );
     assert!(report.indexable_frames.is_none());
+    })
 }
 
 /// The one state where the two rule sources deliberately disagree, pinned so it stays
