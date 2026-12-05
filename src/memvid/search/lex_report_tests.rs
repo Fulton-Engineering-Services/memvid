@@ -93,7 +93,8 @@ fn assert_gate_agrees(mem: &mut Memvid, state: &str) -> LexEngineReport {
 /// rule fixed the open path rebuilds such an index instead of reaching this state.
 fn emptied_engine(mem: &mut Memvid) {
     mem.tantivy = Some(TantivyEngine::create().unwrap());
-    mem.tantivy_dirty = false;
+    mem.tantivy_ids_corrupt = false;
+    mem.tantivy_pending = false;
 }
 
 fn text_store(path: &std::path::Path, tokens: &[&str]) -> Memvid {
@@ -137,7 +138,8 @@ fn lex_engine_report_never_opens_the_engine() {
     );
 
     mem.tantivy = None;
-    mem.tantivy_dirty = false;
+    mem.tantivy_ids_corrupt = false;
+    mem.tantivy_pending = false;
 
     let report = mem
         .lex_engine_report()
@@ -406,7 +408,8 @@ fn lex_engine_report_never_fabricates_a_document_claim() {
     // not look at as a computed zero would refuse a store the gate accepts.
     let mut cold = text_store(&dir.path().join("no-pass.mv2"), &["septentrional"]);
     cold.tantivy = None;
-    cold.tantivy_dirty = false;
+    cold.tantivy_ids_corrupt = false;
+    cold.tantivy_pending = false;
     let report = assert_gate_agrees(&mut cold, "cold-no-pass");
     assert_eq!(report.indexable_frames, None);
     assert!(!gate_refuses(report));

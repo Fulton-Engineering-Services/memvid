@@ -431,7 +431,8 @@ impl Memvid {
         let original_dirty = self.dirty;
         let original_lex_enabled = self.lex_enabled;
         #[cfg(feature = "lex")]
-        let original_tantivy_dirty = self.tantivy_dirty;
+        let original_tantivy_ids_corrupt = self.tantivy_ids_corrupt;
+        let original_tantivy_pending = self.tantivy_pending;
 
         let destination_path = self.path().to_path_buf();
         let mut original_file = Some(original_file);
@@ -466,7 +467,8 @@ impl Memvid {
                         self.lex_enabled = original_lex_enabled;
                         #[cfg(feature = "lex")]
                         {
-                            self.tantivy_dirty = original_tantivy_dirty;
+                            self.tantivy_ids_corrupt = original_tantivy_ids_corrupt;
+                            self.tantivy_pending = original_tantivy_pending;
                         }
                         // `op` may have taken a frame-pass verdict and then failed
                         // after mutating the frame table. Rollback restores both
@@ -494,7 +496,8 @@ impl Memvid {
                 self.lex_enabled = original_lex_enabled;
                 #[cfg(feature = "lex")]
                 {
-                    self.tantivy_dirty = original_tantivy_dirty;
+                    self.tantivy_ids_corrupt = original_tantivy_ids_corrupt;
+                    self.tantivy_pending = original_tantivy_pending;
                 }
                 // Same reasoning as the commit-failure arm above.
                 #[cfg(feature = "lex")]
@@ -914,7 +917,8 @@ impl Memvid {
         #[cfg(feature = "lex")]
         {
             self.tantivy = tantivy_backup;
-            self.tantivy_dirty = false;
+            self.tantivy_ids_corrupt = false;
+            self.tantivy_pending = false;
         }
 
         let _delta = result?;
@@ -1153,7 +1157,7 @@ impl Memvid {
 
                             if !prepared_docs.is_empty() {
                                 engine.commit()?;
-                                self.tantivy_dirty = true;
+                                self.tantivy_pending = true;
                             }
 
                             tracing::info!(
@@ -1207,7 +1211,10 @@ impl Memvid {
 
         // Flush Tantivy index if dirty (from parallel path or pending updates)
         #[cfg(feature = "lex")]
-        if self.tantivy_dirty || (!indexes_rebuilt && self.tantivy_index_pending()) {
+        if self.tantivy_ids_corrupt
+            || self.tantivy_pending
+            || (!indexes_rebuilt && self.tantivy_index_pending())
+        {
             self.flush_tantivy()?;
         }
 
@@ -1524,7 +1531,7 @@ impl Memvid {
                             (self.tantivy.as_mut(), index_text.as_ref())
                         {
                             engine.add_frame(&frame, text)?;
-                            self.tantivy_dirty = true;
+                            self.tantivy_pending = true;
 
                             // Generate sketch for fast candidate pre-filtering
                             // Uses the same text as tantivy indexing for consistency
@@ -2195,7 +2202,7 @@ impl Memvid {
         if self.lex_enabled {
             #[cfg(feature = "lex")]
             {
-                if self.tantivy_dirty {
+                if self.tantivy_ids_corrupt {
                     // instant_index was used: frames were added to Tantivy with WAL
                     // sequence numbers as IDs, which don't match the actual frame IDs
                     // assigned during apply_records(). Must do a full rebuild to fix IDs.
@@ -2266,6 +2273,12 @@ impl Memvid {
                         }
                         engine.commit()?;
                     }
+                } else if self.tantivy_pending {
+                    // Deletes (and other writer ops) are staged in the engine and no
+                    // frames were inserted, so there is nothing to re-index. This body
+                    // stays empty on purpose: `flush_tantivy()` below runs unconditionally
+                    // and calls `engine.commit()`, which applies the staged term deletes.
+                    // Clearing the flags here would be redundant and would race the flush.
                 } else {
                     // Full rebuild path: no engine or no new frames (e.g., doctor repair).
                     // Clear embedded storage to avoid carrying stale segments between rebuilds.
@@ -2288,7 +2301,7 @@ impl Memvid {
                 self.lex_enabled = true;
 
                 // Mark Tantivy as dirty so it gets flushed
-                self.tantivy_dirty = true;
+                self.tantivy_pending = true;
 
                 // Position embedded Tantivy segments immediately after the time index.
                 self.data_end = footer_offset;
@@ -2805,7 +2818,9 @@ impl Memvid {
         #[cfg(feature = "lex")]
         if let Some(engine) = self.tantivy.as_mut() {
             engine.delete_frame(frame_id)?;
-            self.tantivy_dirty = true;
+            // `delete_frame` stages an O(1) term delete in the engine; it needs a
+            // commit and flush, never a full re-serialisation of the index.
+            self.tantivy_pending = true;
         }
         if let Some(index) = self.lex_index.as_mut() {
             index.remove_document(frame_id);
@@ -3179,7 +3194,8 @@ impl Memvid {
         #[cfg(feature = "lex")]
         {
             self.tantivy = None;
-            self.tantivy_dirty = false;
+            self.tantivy_ids_corrupt = false;
+            self.tantivy_pending = false;
         }
 
         self.rebuild_indexes(&[], &[])?;
@@ -4089,7 +4105,7 @@ impl Memvid {
                 if let Some(engine) = self.tantivy.as_mut() {
                     engine.add_frame(&temp_frame, text)?;
                     engine.soft_commit()?;
-                    self.tantivy_dirty = true;
+                    self.tantivy_ids_corrupt = true;
 
                     tracing::debug!(
                         frame_id = frame_id,

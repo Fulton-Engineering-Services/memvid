@@ -81,7 +81,18 @@ pub struct Memvid {
     #[cfg(feature = "lex")]
     pub(crate) tantivy: Option<TantivyEngine>,
     #[cfg(feature = "lex")]
-    pub(crate) tantivy_dirty: bool,
+    /// The lexical index's frame IDs no longer match the TOC's. Set only by the
+    /// `instant_index` path, which indexes frames under their WAL sequence
+    /// numbers before `apply_records` assigns the real IDs. Resolving it means a
+    /// full `init_tantivy()` + `rebuild_tantivy_engine()`; anything less leaves
+    /// the index pointing at frames that do not exist under those IDs.
+    pub(crate) tantivy_ids_corrupt: bool,
+    /// Writer operations are staged in the Tantivy engine and need only
+    /// `commit()` plus a flush, which costs O(pending operations). An O(1) term
+    /// delete lands here, never in [`Self::tantivy_ids_corrupt`] — conflating the
+    /// two is what made a delete re-serialise the entire index.
+    #[cfg(feature = "lex")]
+    pub(crate) tantivy_pending: bool,
     /// Memoised outcome of the lexical frame pass, keyed by the
     /// `(generation, toc.toc_checksum)` pair it was computed against. Consulted
     /// only by the read-side accessor; see
@@ -219,7 +230,9 @@ impl Memvid {
             #[cfg(feature = "lex")]
             tantivy: None,
             #[cfg(feature = "lex")]
-            tantivy_dirty: false,
+            tantivy_ids_corrupt: false,
+            #[cfg(feature = "lex")]
+            tantivy_pending: false,
             #[cfg(feature = "lex")]
             lex_indexable_memo: None,
             #[cfg(all(test, feature = "lex"))]
@@ -446,7 +459,9 @@ impl Memvid {
             #[cfg(feature = "lex")]
             tantivy: None,
             #[cfg(feature = "lex")]
-            tantivy_dirty: false,
+            tantivy_ids_corrupt: false,
+            #[cfg(feature = "lex")]
+            tantivy_pending: false,
             #[cfg(feature = "lex")]
             lex_indexable_memo: None,
             #[cfg(all(test, feature = "lex"))]
@@ -586,7 +601,9 @@ impl Memvid {
             #[cfg(feature = "lex")]
             tantivy: None,
             #[cfg(feature = "lex")]
-            tantivy_dirty: false,
+            tantivy_ids_corrupt: false,
+            #[cfg(feature = "lex")]
+            tantivy_pending: false,
             #[cfg(feature = "lex")]
             lex_indexable_memo: None,
             #[cfg(all(test, feature = "lex"))]

@@ -357,7 +357,7 @@ pub(crate) fn run_serial_test<T>(f: impl FnOnce() -> T) -> T {
 impl Memvid {
     #[cfg(feature = "lex")]
     fn tantivy_index_pending(&self) -> bool {
-        self.tantivy_dirty
+        self.tantivy_ids_corrupt || self.tantivy_pending
     }
 
     #[cfg(not(feature = "lex"))]
@@ -367,7 +367,7 @@ impl Memvid {
 
     #[cfg(feature = "lex")]
     fn flush_tantivy_conditional(&mut self, embed_snapshot: bool) -> Result<()> {
-        if !self.tantivy_dirty {
+        if !self.tantivy_ids_corrupt && !self.tantivy_pending {
             return Ok(());
         }
         if let Some(engine) = self.tantivy.as_mut() {
@@ -377,7 +377,11 @@ impl Memvid {
                 self.update_embedded_lex_snapshot(snapshot)?;
             }
         }
-        self.tantivy_dirty = false;
+        // Flushing resolves both meanings: pending writer ops are committed and
+        // the embedded snapshot now describes the current engine, so any ID
+        // corruption the rebuild just repaired is likewise resolved.
+        self.tantivy_ids_corrupt = false;
+        self.tantivy_pending = false;
         Ok(())
     }
 
