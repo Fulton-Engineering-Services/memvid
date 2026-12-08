@@ -819,10 +819,27 @@ impl Memvid {
 
     pub(crate) fn init_tantivy(&mut self) -> Result<()> {
         if !self.lex_enabled {
-            self.tantivy = None;
-            self.tantivy_ids_corrupt = false;
-            self.tantivy_pending = false;
-            return Ok(());
+            // A TOC with no lexical trace re-derives `lex_enabled = false`
+            // on every open, and every lex block gated on it — the commit
+            // rebuild, vacuum, the commit gate — then skips: the store's
+            // frames are indexable but nothing ever indexes them again (the
+            // FES/memvid-kb-rs#135 dead state). A cheap frame pass decides:
+            // any Active frame with non-blank `search_text` — the canonical
+            // rule's IndexExplicit precondition — means the store has text
+            // to index, so re-enable and fall through to the engine setup
+            // below. A store that genuinely has nothing to index stays off.
+            if !self.has_indexable_text_frames() {
+                self.tantivy = None;
+                self.tantivy_ids_corrupt = false;
+                self.tantivy_pending = false;
+                return Ok(());
+            }
+            tracing::warn!(
+                "lexical index was not enabled but the store has frames with \
+                 search text; re-enabling it and rebuilding from the frames"
+            );
+            self.lex_enabled = true;
+            self.toc.segment_catalog.lex_enabled = true;
         }
 
         let segments = if self.toc.segment_catalog.tantivy_segments.is_empty() {
@@ -925,6 +942,18 @@ impl Memvid {
         self.lex_enabled = true;
 
         Ok(())
+    }
+
+    /// Whether any Active frame carries non-blank `search_text` — the
+    /// canonical rule's `IndexExplicit` precondition, and the cheap half of
+    /// "the store has text for the lexical index to hold". No payload is
+    /// read: a frame whose text must be derived is not counted here, which
+    /// keeps this a precondition test rather than the selection rule itself.
+    pub(crate) fn has_indexable_text_frames(&self) -> bool {
+        self.toc.frames.iter().any(|frame| {
+            frame.status == FrameStatus::Active
+                && crate::memvid::lifecycle::search_text_is_present(frame.search_text.as_deref())
+        })
     }
 
     #[must_use]

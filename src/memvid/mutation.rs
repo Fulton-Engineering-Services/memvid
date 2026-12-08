@@ -49,7 +49,7 @@ use crate::reader::{
     ReaderRegistry,
 };
 #[cfg(feature = "lex")]
-use crate::search::{EmbeddedLexSegment, LexWalBatch, TantivySnapshot};
+use crate::search::{EmbeddedLexSegment, LexWalBatch, TantivyEngine, TantivySnapshot};
 use crate::triplet::TripletExtractor;
 #[cfg(feature = "lex")]
 use crate::types::TantivySegmentDescriptor;
@@ -969,7 +969,7 @@ impl Memvid {
     /// `commit_skip_indexes()` — call it once after all batches are done.
     pub fn finalize_indexes(&mut self) -> Result<()> {
         self.ensure_writable()?;
-        self.rebuild_indexes(&[], &[])?;
+        self.rebuild_indexes(&[])?;
         self.rewrite_toc_footer()?;
         self.header.toc_checksum = self.toc.toc_checksum;
         crate::persist_header(&mut self.file, &self.header)?;
@@ -994,7 +994,7 @@ impl Memvid {
                 clip_needs_persist = clip_needs_persist,
                 "commit applied delta"
             );
-            self.rebuild_indexes(&delta.inserted_embeddings, &delta.inserted_frames)?;
+            self.rebuild_indexes(&delta.inserted_embeddings)?;
             indexes_rebuilt = true;
         }
 
@@ -1204,7 +1204,7 @@ impl Memvid {
                 );
             } else {
                 // Fall back to sequential rebuild if no segments were generated
-                self.rebuild_indexes(&delta.inserted_embeddings, &delta.inserted_frames)?;
+                self.rebuild_indexes(&delta.inserted_embeddings)?;
                 indexes_rebuilt = true;
             }
         }
@@ -1275,7 +1275,7 @@ impl Memvid {
                 inserted_time_entries = delta.inserted_time_entries.len(),
                 "recover applied delta"
             );
-            self.rebuild_indexes(&delta.inserted_embeddings, &delta.inserted_frames)?;
+            self.rebuild_indexes(&delta.inserted_embeddings)?;
         } else if self.tantivy_index_pending() {
             self.flush_tantivy()?;
         }
@@ -2140,11 +2140,7 @@ impl Memvid {
         self.remove_frame_from_indexes(frame_id)
     }
 
-    pub(crate) fn rebuild_indexes(
-        &mut self,
-        new_vec_docs: &[(FrameId, Vec<f32>)],
-        inserted_frame_ids: &[FrameId],
-    ) -> Result<()> {
+    pub(crate) fn rebuild_indexes(&mut self, new_vec_docs: &[(FrameId, Vec<f32>)]) -> Result<()> {
         if self.toc.frames.is_empty() && !self.lex_enabled && !self.vec_enabled {
             return Ok(());
         }
@@ -2219,66 +2215,16 @@ impl Memvid {
                             reason: "tantivy engine missing during rebuild".into(),
                         });
                     }
-                } else if self.tantivy.is_some() && !inserted_frame_ids.is_empty() {
-                    // Incremental path: engine exists (from open() or previous commit),
-                    // instant_index was NOT used so no wrong IDs. Just add new frames.
-                    // This is O(batch_size) — the key optimization for bulk ingestion.
-                    //
-                    // Collect frames + text first to avoid borrow conflicts with engine.
-                    let max_payload = crate::memvid::search::max_index_payload();
-                    let mut prepared_docs: Vec<(Frame, String)> = Vec::new();
-                    use crate::memvid::lifecycle::{
-                        LexFramePlan, lex_derived_text_is_indexable, lex_frame_plan,
-                    };
-                    for &frame_id in inserted_frame_ids {
-                        let Ok(idx) = usize::try_from(frame_id) else {
-                            continue;
-                        };
-                        let frame = match self.toc.frames.get(idx) {
-                            Some(f) => f.clone(),
-                            None => continue,
-                        };
-                        if frame.status != FrameStatus::Active {
-                            continue;
-                        }
-                        match lex_frame_plan(
-                            crate::memvid::lifecycle::lex_explicit_text_is_present(
-                                frame.search_text.as_deref(),
-                            ),
-                            frame.metadata.as_ref().and_then(|m| m.mime.as_deref()),
-                            frame.payload_length,
-                            max_payload,
-                        ) {
-                            LexFramePlan::IndexExplicit => {
-                                if let Some(search_text) = frame.search_text.clone() {
-                                    prepared_docs.push((frame, search_text));
-                                }
-                            }
-                            LexFramePlan::DeriveThenIndex => {
-                                let text = self.frame_search_text(&frame)?;
-                                if lex_derived_text_is_indexable(&text) {
-                                    prepared_docs.push((frame, text));
-                                }
-                            }
-                            LexFramePlan::Skip(reason) => {
-                                tracing::debug!(
-                                    "skipping frame {frame_id} from the lexical index: {reason}"
-                                );
-                            }
-                        }
-                    }
-                    if let Some(engine) = self.tantivy.as_mut() {
-                        for (frame, text) in &prepared_docs {
-                            engine.add_frame(frame, text)?;
-                        }
-                        engine.commit()?;
-                    }
                 } else if self.tantivy_pending {
-                    // Deletes (and other writer ops) are staged in the engine and no
-                    // frames were inserted, so there is nothing to re-index. This body
-                    // stays empty on purpose: `flush_tantivy()` below runs unconditionally
-                    // and calls `engine.commit()`, which applies the staged term deletes.
-                    // Clearing the flags here would be redundant and would race the flush.
+                    // Inserted frames were already indexed by the delta path in
+                    // `apply_records`, which sets `tantivy_pending` when it adds
+                    // them — that path is the single source of indexing for
+                    // inserted frames. Deletes and other writer ops are staged in
+                    // the engine the same way. There is nothing to re-index here:
+                    // this body stays empty on purpose, `flush_tantivy()` below
+                    // runs unconditionally and calls `engine.commit()`, which
+                    // applies the staged operations. Clearing the flags here
+                    // would be redundant and would race the flush.
                 } else {
                     // Full rebuild path: no engine or no new frames (e.g., doctor repair).
                     // Clear embedded storage to avoid carrying stale segments between rebuilds.
@@ -2446,10 +2392,8 @@ impl Memvid {
         crate::persist_header(&mut self.file, &self.header)?;
 
         #[cfg(feature = "lex")]
-        if self.lex_enabled
-            && let Some(ref engine) = self.tantivy
-        {
-            let doc_count = engine.num_docs();
+        if self.lex_enabled && self.tantivy.is_some() {
+            let doc_count = self.tantivy.as_ref().map_or(0, TantivyEngine::num_docs);
             let active_frame_count = self
                 .toc
                 .frames
@@ -2457,30 +2401,39 @@ impl Memvid {
                 .filter(|f| f.status == FrameStatus::Active)
                 .count();
 
-            // Count frames that would actually be indexed by rebuild_tantivy_engine
-            // Uses the same logic: content-type based check + size limit
-            let text_indexable_count = self
-                .toc
-                .frames
-                .iter()
-                .filter(|f| crate::memvid::search::is_frame_text_indexable(f))
-                .count();
+            // Count frames that would actually be indexed by
+            // rebuild_tantivy_engine, with the same canonical rule the
+            // rebuild asks. The strict MIME gate this used to apply counts
+            // a record (no declared content type) as unindexable while the
+            // rebuild indexes it, so the log reported "(0 text-indexable)"
+            // for stores it had just filled (the issue #135 diagnostic
+            // hole). A failed frame pass reports no count rather than a
+            // wrong one; the commit gate runs its own pass and refuses on
+            // the failure, so skipping the log here loses no protection.
+            match self.lex_indexable_frame_count_fresh() {
+                Ok(text_indexable_count) => {
+                    // Only fail if we have text-indexable frames but none got indexed
+                    // This avoids false positives for binary files (videos, images)
+                    if doc_count == 0 && text_indexable_count > 0 {
+                        return Err(MemvidError::Doctor {
+                            reason: format!(
+                                "Lex index rebuild failed: 0 documents indexed from {text_indexable_count} text-indexable frames. \
+                                    This indicates a critical failure in the rebuild process."
+                            ),
+                        });
+                    }
 
-            // Only fail if we have text-indexable frames but none got indexed
-            // This avoids false positives for binary files (videos, images)
-            if doc_count == 0 && text_indexable_count > 0 {
-                return Err(MemvidError::Doctor {
-                    reason: format!(
-                        "Lex index rebuild failed: 0 documents indexed from {text_indexable_count} text-indexable frames. \
-                            This indicates a critical failure in the rebuild process."
-                    ),
-                });
+                    // Success! Log it
+                    log::info!(
+                        "✓ Doctor lex index rebuild succeeded: {doc_count} docs from {active_frame_count} frames ({text_indexable_count} text-indexable)"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "lexical frame pass failed; no doctor log count this commit: {err}"
+                    );
+                }
             }
-
-            // Success! Log it
-            log::info!(
-                "✓ Doctor lex index rebuild succeeded: {doc_count} docs from {active_frame_count} frames ({text_indexable_count} text-indexable)"
-            );
         }
 
         Ok(())
@@ -2959,6 +2912,7 @@ impl Memvid {
         tracing::info!(
             vec_segments = self.toc.segment_catalog.vec_segments.len(),
             lex_segments = self.toc.segment_catalog.lex_segments.len(),
+            tantivy_segments = self.toc.segment_catalog.tantivy_segments.len(),
             time_segments = self.toc.segment_catalog.time_segments.len(),
             footer_offset = self.header.footer_offset,
             data_end = self.data_end,
@@ -3196,9 +3150,20 @@ impl Memvid {
             self.tantivy = None;
             self.tantivy_ids_corrupt = false;
             self.tantivy_pending = false;
+            // The documented recovery must not be gated on a flag the dead
+            // state clears: when the store has frames with text to index,
+            // re-enable lex so `rebuild_indexes` runs its lex block and
+            // re-advertises the index. Without this, a store whose
+            // persisted lexical trace was lost stays lexically dead through
+            // the one operation documented to repair it (the issue #135
+            // dead state).
+            if !self.lex_enabled && self.has_indexable_text_frames() {
+                self.lex_enabled = true;
+                self.toc.segment_catalog.lex_enabled = true;
+            }
         }
 
-        self.rebuild_indexes(&[], &[])?;
+        self.rebuild_indexes(&[])?;
         // Relocate the sketch track below the new compaction point: it is the one
         // registered region `rebuild_indexes` does not re-persist. `persist_sketch_track`
         // writes at the post-rebuild footer and re-registers its manifest, so the
