@@ -1174,7 +1174,7 @@ mod tests {
                 mem.put_bytes(b"repair").expect("put");
                 mem.commit().expect("commit");
                 // Explicitly rebuild indexes to create time_index (new implementation requires this)
-                mem.rebuild_indexes(&[], &[]).expect("rebuild");
+                mem.rebuild_indexes(&[]).expect("rebuild");
                 mem.commit().expect("commit after rebuild");
                 println!(
                     "test: post-commit header footer_offset={}",

@@ -25,6 +25,8 @@ mod lex_incomplete_tests;
 mod lex_integrity_tests;
 #[cfg(all(test, feature = "lex"))]
 mod lex_report_tests;
+#[cfg(all(test, feature = "lex"))]
+mod lex_wedge_tests;
 #[cfg(feature = "lex")]
 mod tantivy;
 #[cfg(any(feature = "lex", feature = "temporal_track"))]
@@ -193,45 +195,36 @@ impl Memvid {
             };
         }
 
-        // SKETCH PRE-FILTER: Use sketch track for fast candidate generation if available
-        // This dramatically reduces the number of documents sent to BM25/Tantivy
+        // SKETCH PRE-FILTER: Use the sketch track's term filters for fast
+        // candidate generation when they can vouch for the store. This is
+        // containment-based only: the SimHash similarity gate that
+        // `find_sketch_candidates` applies is not a superset of exact
+        // matches — a short query against a frame whose indexed text is
+        // dominated by other tokens lands outside any Hamming threshold and
+        // the exact match is silently dropped (the FES/memvid-kb-rs#135
+        // wedge) — so it must not restrict candidates. BM25 reranks anyway.
         if self.has_sketches() && has_text_terms && !request.no_sketch {
             let sketch_start = Instant::now();
-            let sketch_options = crate::SketchSearchOptions {
-                // Use relaxed threshold for better recall - BM25 will rerank anyway
-                hamming_threshold: 32,
-                // Get more candidates than needed - BM25 will select the best
-                max_candidates: (params.top_k * 10).max(500),
-                min_score: 0.0,
-            };
-            let sketch_candidates =
-                self.find_sketch_candidates(&request.query, Some(sketch_options));
-
-            if !sketch_candidates.is_empty() {
-                let sketch_set: HashSet<FrameId> =
-                    sketch_candidates.iter().map(|c| c.frame_id).collect();
-
+            if let Some(term_candidates) = self.find_lexical_term_candidates(&request.query) {
+                let candidate_count = term_candidates.len();
                 tracing::debug!(
-                    sketch_candidates = sketch_candidates.len(),
+                    term_candidates = candidate_count,
                     sketch_time_us = sketch_start.elapsed().as_micros(),
-                    "sketch pre-filter applied"
+                    "sketch term pre-filter applied"
                 );
-
                 candidate_filter = match candidate_filter {
                     Some(existing) => {
-                        // Intersection: keep only IDs that pass both filters
+                        // Both sets are sound supersets of the true result,
+                        // so their intersection is sound too: an empty
+                        // intersection is an empty result, never a reason
+                        // to drop the other filter.
                         let filtered: HashSet<FrameId> = existing
                             .into_iter()
-                            .filter(|id| sketch_set.contains(id))
+                            .filter(|id| term_candidates.contains(id))
                             .collect();
-                        if filtered.is_empty() {
-                            // Fall back to sketch-only if intersection is empty
-                            Some(sketch_set)
-                        } else {
-                            Some(filtered)
-                        }
+                        Some(filtered)
                     }
-                    None => Some(sketch_set),
+                    None => Some(term_candidates),
                 };
             }
         }

@@ -12,9 +12,11 @@
 
 use crate::memvid::lifecycle::Memvid;
 use crate::types::{
-    DEFAULT_HAMMING_THRESHOLD, FrameId, QuerySketch, SketchEntry, SketchTrack, SketchTrackStats,
-    SketchVariant, generate_sketch,
+    DEFAULT_HAMMING_THRESHOLD, FrameId, FrameStatus, QuerySketch, SketchEntry, SketchTrack,
+    SketchTrackStats, SketchVariant, generate_sketch, hash_token, term_filter_maybe_contains,
+    tokenize_for_sketch,
 };
+use std::collections::HashSet;
 
 /// Result of a sketch candidate search.
 #[derive(Debug, Clone)]
@@ -278,6 +280,75 @@ impl Memvid {
         };
 
         (result, stats)
+    }
+
+    /// Candidate frame IDs for a lexical query, or `None` when the query
+    /// carries no token the sketch tokenizer can represent, or no frame
+    /// could match.
+    ///
+    /// The search path may use the returned set as a hard candidate filter
+    /// because this is containment-based, not similarity-based: a frame
+    /// whose text contains a query token always has that token's bits set in
+    /// its term filter (same hash function, same filter size), so the
+    /// membership test has no false negatives *for tokens the sketch
+    /// tokenizer produces*. [`Memvid::find_sketch_candidates`] additionally
+    /// gates on SimHash similarity, which is not containment: a short query
+    /// against a frame whose indexed text is dominated by other tokens lands
+    /// outside any Hamming threshold and the exact match is silently dropped
+    /// — the recall hole behind the FES/memvid-kb-rs#135 lexical wedge.
+    ///
+    /// The assumption to name: the term filters vouch only for the tokens
+    /// `tokenize_for_sketch` produces, while Tantivy stems at index and
+    /// query time. A frame holding only a morphological variant of a query
+    /// token (frame "technologies", query "technology") is a BM25 match
+    /// whose filter lacks the query token's bit positions, so this filter
+    /// can drop such a frame. It never fires for exact-token queries (the
+    /// service's record markers); closing it would require stemming on both
+    /// sides of the sketch format.
+    ///
+    /// Frames the sketch track cannot vouch for — committed while the engine
+    /// was absent (e.g. through [`Memvid::commit_skip_indexes`], which skips
+    /// sketch insertion), or never indexed and never sketched — join the set
+    /// unconditionally: a candidate filter is only sound as a superset of
+    /// the true matches, and an uncovered frame might be one. An empty set
+    /// returns `None`; the caller must then fall through to the full search
+    /// rather than assert an empty result the tokenizers' agreement has not
+    /// earned.
+    #[must_use]
+    pub fn find_lexical_term_candidates(&self, query: &str) -> Option<HashSet<FrameId>> {
+        let tokens = tokenize_for_sketch(query);
+        if tokens.is_empty() {
+            return None;
+        }
+        let hashes: Vec<u64> = tokens.iter().map(|token| hash_token(token)).collect();
+        let sketch_ids: HashSet<FrameId> = self
+            .sketch_track
+            .iter()
+            .map(|entry| entry.frame_id)
+            .collect();
+        let mut candidates: HashSet<FrameId> = self
+            .sketch_track
+            .iter()
+            .filter(|entry| {
+                hashes
+                    .iter()
+                    .any(|hash| term_filter_maybe_contains(&entry.term_filter, *hash))
+            })
+            .map(|entry| entry.frame_id)
+            .collect();
+        // Uncovered frames join unconditionally: the filter is only sound as
+        // a superset of the true matches, and partial coverage is real
+        // (commit_skip_indexes committed frames get no sketch entries, and
+        // a full rebuild can admit frames the delta path never indexed).
+        for frame in &self.toc.frames {
+            if frame.status == FrameStatus::Active && !sketch_ids.contains(&frame.id) {
+                candidates.insert(frame.id);
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(candidates)
     }
 }
 
