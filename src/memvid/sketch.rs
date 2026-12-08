@@ -12,9 +12,11 @@
 
 use crate::memvid::lifecycle::Memvid;
 use crate::types::{
-    DEFAULT_HAMMING_THRESHOLD, FrameId, QuerySketch, SketchEntry, SketchTrack, SketchTrackStats,
-    SketchVariant, generate_sketch,
+    DEFAULT_HAMMING_THRESHOLD, FrameId, FrameStatus, QuerySketch, SketchEntry, SketchTrack,
+    SketchTrackStats, SketchVariant, generate_sketch, hash_token, term_filter_maybe_contains,
+    tokenize_for_sketch,
 };
+use std::collections::HashSet;
 
 /// Result of a sketch candidate search.
 #[derive(Debug, Clone)]
@@ -278,6 +280,66 @@ impl Memvid {
         };
 
         (result, stats)
+    }
+
+    /// Recall-safe candidate frame IDs for a lexical query, or `None` when
+    /// the sketch track cannot vouch for the store.
+    ///
+    /// The search path may use the returned set as a hard candidate filter
+    /// only because this is containment-based, not similarity-based: a frame
+    /// whose text contains a query token always has that token's bits set in
+    /// its term filter (same hash function, same filter size), so the
+    /// membership test has no false negatives and every frame BM25 could
+    /// match survives. [`Memvid::find_sketch_candidates`] additionally gates
+    /// on SimHash similarity, which is not containment: a short query
+    /// against a frame whose indexed text is dominated by other tokens lands
+    /// outside any Hamming threshold and the exact match is silently dropped
+    /// — the recall hole behind the FES/memvid-kb-rs#135 lexical wedge.
+    ///
+    /// `None` means "do not filter": either the track does not cover every
+    /// active frame (a frame the index can hold has no sketch entry to
+    /// filter with — partial coverage happens when frames were committed
+    /// through [`Memvid::commit_skip_indexes`], which skips sketch
+    /// insertion), or the query carries no token the sketch tokenizer can
+    /// represent, or no frame may contain any query token. In all three the
+    /// caller must fall through to the full search rather than assert an
+    /// empty result the tokenizers' agreement has not earned.
+    #[must_use]
+    pub fn find_lexical_term_candidates(&self, query: &str) -> Option<HashSet<FrameId>> {
+        // Coverage guard: filtering is only sound when every frame the
+        // index can hold has a sketch entry to filter with.
+        let sketch_ids: HashSet<FrameId> = self
+            .sketch_track
+            .iter()
+            .map(|entry| entry.frame_id)
+            .collect();
+        let covered = self
+            .toc
+            .frames
+            .iter()
+            .all(|frame| frame.status != FrameStatus::Active || sketch_ids.contains(&frame.id));
+        if !covered {
+            return None;
+        }
+        let tokens = tokenize_for_sketch(query);
+        if tokens.is_empty() {
+            return None;
+        }
+        let hashes: Vec<u64> = tokens.iter().map(|token| hash_token(token)).collect();
+        let candidates: HashSet<FrameId> = self
+            .sketch_track
+            .iter()
+            .filter(|entry| {
+                hashes
+                    .iter()
+                    .any(|hash| term_filter_maybe_contains(&entry.term_filter, *hash))
+            })
+            .map(|entry| entry.frame_id)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(candidates)
     }
 }
 
