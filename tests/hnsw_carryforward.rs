@@ -824,3 +824,66 @@ fn search_width_advertises_a_ceiling_the_graph_may_not_reach() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// embedded_frame_ids() -- the back-fill skip predicate
+// ---------------------------------------------------------------------------
+
+/// `embedded_frame_ids()` must report exactly the frames the vector index holds.
+///
+/// This is the predicate `memvid-kb-rs`'s record-embedding back-fill uses to stop
+/// re-embedding the whole store on every boot, so it has to agree with the frame
+/// table on a committed store, follow `put_with_embedding` on a live handle, and
+/// answer empty (not panic) when no vector index exists.
+#[test]
+fn embedded_frame_ids_matches_vector_index_membership() {
+    // No vector index enabled: empty, not a panic.
+    let bare_dir = TempDir::new().unwrap();
+    let bare = Memvid::create(bare_dir.path().join("bare.mv2")).expect("create bare");
+    assert!(
+        bare.embedded_frame_ids().is_empty(),
+        "no vec index enabled -> no embedded ids"
+    );
+
+    let dir = TempDir::new().unwrap();
+    build_store(dir.path());
+    let mut mem = Memvid::open(dir.path().join("store.mv2")).expect("open");
+
+    // Ground truth, not the accessor's own output: frame ids are dense indices
+    // into the frame table (see `next_frame_id`), so a fresh store that
+    // committed `N_VECTORS` frames holds exactly ids `0..N_VECTORS`. The
+    // accessor must report precisely that set -- no more (deleted/unembedded
+    // frames) and no less (the D1 silent-loss class).
+    let expected: Vec<u64> = (0..N_VECTORS as u64).collect();
+    let mut reported = mem.embedded_frame_ids();
+    reported.sort_unstable();
+    assert_eq!(
+        reported, expected,
+        "committed store: embedded ids must match the frame table exactly"
+    );
+    assert_eq!(
+        reported.len(),
+        mem.vector_count(),
+        "embedded ids and vector_count must agree"
+    );
+
+    // A frame embedded on the live handle joins the set once committed -- the
+    // boot shape the back-fill reads at. (`put_with_embedding` returns the WAL
+    // sequence number, not the frame id, so the expected set comes from the
+    // dense-id invariant again.)
+    mem.put_with_embedding("fresh frame".as_bytes(), foreign_embedding())
+        .expect("put_with_embedding");
+    mem.commit().expect("commit");
+    let mut after = mem.embedded_frame_ids();
+    after.sort_unstable();
+    assert_eq!(
+        after,
+        (0..=N_VECTORS as u64).collect::<Vec<_>>(),
+        "the committed fresh frame must appear as its dense frame id"
+    );
+    assert_eq!(
+        after.len(),
+        mem.vector_count(),
+        "and agree with the counter"
+    );
+}
