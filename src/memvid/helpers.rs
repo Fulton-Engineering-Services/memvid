@@ -6,7 +6,7 @@ use crate::memvid::lifecycle::Memvid;
 use crate::memvid::mutation::augment_search_text;
 use crate::types::Frame;
 use crate::types::{
-    EmbeddingIdentity, EmbeddingIdentityCount, EmbeddingIdentitySummary, FrameStatus,
+    EmbeddingIdentity, EmbeddingIdentityCount, EmbeddingIdentitySummary, FrameId, FrameStatus,
 };
 use crate::{MemvidError, Result};
 
@@ -21,6 +21,29 @@ impl Memvid {
             .as_ref()
             .map(|manifest| manifest.dimension)
             .filter(|dim| *dim > 0)
+    }
+
+    /// Returns the ids of the frames that already have a vector in the embedding
+    /// index.
+    ///
+    /// Lets callers such as the record-embedding back-fill skip frames that are
+    /// already embedded without exposing the index itself. Empty when no vector
+    /// index is present.
+    ///
+    /// # Caveat
+    /// A product-quantized (`VecIndex::Compressed`) index yields no entries —
+    /// compressed vectors have no direct f32 access — so this also answers empty
+    /// for a quantized store even though [`Self::vector_count`] is non-zero.
+    /// Callers using this as a "already embedded?" predicate must treat
+    /// *empty ids with non-zero [`Self::vector_count`]* as "membership unknown"
+    /// and decline to skip, or they will re-embed the whole store. The current
+    /// write path never produces a compressed index; the check guards against a
+    /// future quantization step or a hand-quantized artifact.
+    #[must_use]
+    pub fn embedded_frame_ids(&self) -> Vec<FrameId> {
+        self.vec_index.as_ref().map_or_else(Vec::new, |index| {
+            index.entries().map(|(id, _)| id).collect()
+        })
     }
 
     /// Returns the best-effort vector index dimension for this memory.
